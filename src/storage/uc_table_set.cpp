@@ -445,6 +445,10 @@ bool TableInformation::IsCatalogManaged() const {
 // column is dropped or added nothing lines them up. Such a table reads through its Delta log instead. A table that
 // is not Delta has no log to read, and only a planned scan can read it.
 bool TableInformation::ScanPlanCanRead() const {
+	// Shared tables are only readable through the Delta Sharing protocol
+	if (table_data && table_data->data_source_format == "DELTASHARING") {
+		return false;
+	}
 	if (table_data->data_source_format != "DELTA") {
 		return true;
 	}

@@ -42,6 +42,13 @@ struct UCAPITable {
 	unordered_map<string, string> properties;
 };
 
+//! The files a Delta Sharing `/query` returned. The URLs are presigned and short-lived.
+struct UCDeltaSharingFiles {
+	vector<string> urls;
+	//! Earliest `expirationTimestamp` among the files, epoch milliseconds; 0 when none carried one
+	int64_t min_expiration_ms = 0;
+};
+
 struct UCAPISchema {
 	string schema_name;
 	string catalog_name;
@@ -276,6 +283,13 @@ public:
 	static UCScanPlanResult FetchScanTasks(ClientContext &ctx, const string &catalog_name, const string &schema_name,
 	                                       const string &table_name, const string &plan_task,
 	                                       const UCCredentials &credentials, const string &scan_plan_endpoint);
+
+	// Delta Sharing protocol: POST {endpoint}/shares/{share}/schemas/{schema}/tables/{table}/query
+	// Parses the NDJSON response and returns the presigned Parquet file URLs, plus the earliest
+	// `expirationTimestamp` (epoch ms) any of them carries (0 if the server sent none).
+	static UCDeltaSharingFiles QueryDeltaSharingTable(ClientContext &ctx, const string &endpoint,
+	                                                  const string &share_name, const string &schema_name,
+	                                                  const string &table_name, const string &token);
 };
 
 } // namespace duckdb

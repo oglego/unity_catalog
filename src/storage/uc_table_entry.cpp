@@ -4,6 +4,7 @@
 #include "storage/uc_table_entry.hpp"
 #include "storage/uc_table_set.hpp"
 #include "storage/uc_transaction.hpp"
+#include <chrono>
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/main/database.hpp"
@@ -110,6 +111,30 @@ static TableFunction BuildDeltaScan(ClientContext &context, TableInformation &ta
 	}
 	auto &delta_table = table_entry->Cast<TableCatalogEntry>();
 	return delta_table.GetScanFunction(context, bind_data, lookup_info);
+}
+
+// A copy of the built-in parquet_scan overload taking `argument_type` (the bind mutates the function, so it
+// must be a mutable copy, not the catalog's).
+static TableFunction CopyParquetScanFunction(ClientContext &context, const LogicalType &argument_type) {
+	auto &sys_cat = Catalog::GetSystemCatalog(context);
+	auto &parquet_entry = sys_cat.GetEntry<TableFunctionCatalogEntry>(
+	    context, QualifiedName({Identifier(DEFAULT_SCHEMA)}, Identifier("parquet_scan")));
+	return *parquet_entry.functions.GetFunctionByArguments(context, {argument_type});
+}
+
+// Binds `parquet_fn` over `inputs` the way a bound call would. Nothing is read back off the BoundTableFunction
+// afterwards, and the column names/types the bind reports are not needed by the callers.
+static unique_ptr<FunctionData> BindParquetScan(ClientContext &context, TableFunction &parquet_fn,
+                                                vector<Value> inputs, named_argument_map_t named_params = {}) {
+	vector<LogicalType> input_table_types;
+	vector<Identifier> input_table_names;
+	TableFunctionRef dummy_ref;
+	vector<LogicalType> return_types;
+	vector<Identifier> return_names;
+	BoundTableFunction bound_parquet_fn(parquet_fn);
+	TableFunctionBindInput bind_input(inputs, named_params, input_table_types, input_table_names, nullptr, nullptr,
+	                                  bound_parquet_fn, dummy_ref);
+	return parquet_fn.bind(context, bind_input, return_types, return_names);
 }
 
 // ---------------------------------------------------------------------------
@@ -231,27 +256,12 @@ static unique_ptr<GlobalTableFunctionState> UCScanPlanInitGlobal(ClientContext &
 	tl_uc_file_list = make_shared_ptr<UCMultiFileList>(context, plan, bd.credentials, bd.catalog_name, bd.schema_name,
 	                                                   bd.table_name, bd.scan_plan_endpoint);
 
-	auto &sys_cat = Catalog::GetSystemCatalog(context);
-	auto &parquet_entry = sys_cat.GetEntry<TableFunctionCatalogEntry>(
-	    context, QualifiedName({Identifier(DEFAULT_SCHEMA)}, Identifier("parquet_scan")));
-	// copied out of the set: the bind mutates the function and needs a mutable one
-	auto parquet_fn = *parquet_entry.functions.GetFunctionByArguments(context, {LogicalType::VARCHAR});
+	auto parquet_fn = CopyParquetScanFunction(context, LogicalType::VARCHAR);
 	parquet_fn.get_multi_file_reader = UCMultiFileReaderFactory;
 
 	string scan_path = bd.storage_location.empty() ? "uc://scan_plan" : bd.storage_location;
-	vector<Value> inputs = {Value(scan_path)};
-	named_argument_map_t named_params;
-	vector<LogicalType> input_table_types;
-	vector<Identifier> input_table_names;
-	TableFunctionRef dummy_ref;
-	vector<LogicalType> return_types;
-	vector<Identifier> return_names;
-	// the bind sees the function as a bound call would; nothing is read back off it afterwards
-	BoundTableFunction bound_parquet_fn(parquet_fn);
-	TableFunctionBindInput bind_input(inputs, named_params, input_table_types, input_table_names, nullptr, nullptr,
-	                                  bound_parquet_fn, dummy_ref);
 	try {
-		gstate->inner_bind_data = parquet_fn.bind(context, bind_input, return_types, return_names);
+		gstate->inner_bind_data = BindParquetScan(context, parquet_fn, {Value(scan_path)});
 	} catch (...) {
 		// The factory only consumes the thread-local once parquet's bind reaches
 		// get_multi_file_reader; if bind threw before that, clear it so the list can't be handed to
@@ -279,6 +289,9 @@ static virtual_column_map_t UCScanPlanGetVirtualColumns(ClientContext &, optiona
 static unique_ptr<LocalTableFunctionState> UCScanPlanInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
                                                                GlobalTableFunctionState *global_state) {
 	auto &gstate = global_state->Cast<UCScanPlanGlobalState>();
+	if (!gstate.inner_init_local) {
+		return nullptr;
+	}
 	TableFunctionInitInput inner_input(gstate.inner_bind_data.get(), input.column_ids, input.projection_ids,
 	                                   input.filters);
 	return gstate.inner_init_local(context, inner_input, gstate.inner_global.get());
@@ -286,6 +299,9 @@ static unique_ptr<LocalTableFunctionState> UCScanPlanInitLocal(ExecutionContext 
 
 static void UCScanPlanScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &gstate = data.global_state->Cast<UCScanPlanGlobalState>();
+	if (!gstate.inner_scan) {
+		return;
+	}
 	TableFunctionInput inner_input(gstate.inner_bind_data.get(), data.local_state, gstate.inner_global.get());
 	gstate.inner_scan(context, inner_input, output);
 }
@@ -310,6 +326,283 @@ static TableFunction MakeUCScanPlanTableFunction() {
 	func.init_global = UCScanPlanInitGlobal;
 	func.init_local = UCScanPlanInitLocal;
 	func.function = UCScanPlanScan;
+	func.get_virtual_columns = UCScanPlanGetVirtualColumns;
+	func.table_scan_progress = UCScanPlanProgress;
+	func.filter_pushdown = true;
+	func.projection_pushdown = true;
+	return func;
+}
+
+// ---------------------------------------------------------------------------
+// Delta Sharing (Open Sharing) scan path
+// ---------------------------------------------------------------------------
+
+struct UCDeltaSharingBindData : public FunctionData {
+	string endpoint;
+	string share_name;
+	string schema_name;
+	string table_name;
+	string token;
+	//! The columns as Unity Catalog declares them. The scan's column ids index into these.
+	vector<string> column_names;
+	vector<LogicalType> column_types;
+
+	unique_ptr<FunctionData> Copy() const override {
+		auto result = make_uniq<UCDeltaSharingBindData>();
+		result->endpoint = endpoint;
+		result->share_name = share_name;
+		result->schema_name = schema_name;
+		result->table_name = table_name;
+		result->token = token;
+		result->column_names = column_names;
+		result->column_types = column_types;
+		return std::move(result);
+	}
+	bool Equals(const FunctionData &other_p) const override {
+		// The token is deliberately not compared: it is a credential, not part of the scan's identity.
+		auto &other = other_p.Cast<UCDeltaSharingBindData>();
+		return endpoint == other.endpoint && share_name == other.share_name && schema_name == other.schema_name &&
+		       table_name == other.table_name && column_names == other.column_names &&
+		       column_types == other.column_types;
+	}
+};
+
+struct DeltaSharingCredentials {
+	string endpoint;
+	string token;
+	string share;
+};
+
+// Picks the delta_sharing secret for `catalog_name`. Precedence:
+//   1. a secret whose SHARE equals the catalog name
+//   2. a secret NAMEd after the catalog, or "__default_delta_sharing"
+//   3. the only delta_sharing secret, if there is exactly one
+// With several secrets and no match we throw instead of guessing: picking one arbitrarily would
+// send one share's bearer token to another share's endpoint.
+static bool TryFindDeltaSharingCredentials(ClientContext &context, const string &catalog_name,
+                                           DeltaSharingCredentials &out) {
+	auto &secret_manager = SecretManager::Get(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	auto secrets = secret_manager.AllSecrets(transaction);
+
+	vector<const KeyValueSecret *> candidates;
+	for (auto &entry : secrets) {
+		if (!entry.secret || entry.secret->GetType() != "delta_sharing") {
+			continue;
+		}
+		auto *kv = dynamic_cast<const KeyValueSecret *>(entry.secret.get());
+		if (kv) {
+			candidates.push_back(kv);
+		}
+	}
+	if (candidates.empty()) {
+		return false;
+	}
+
+	const KeyValueSecret *chosen = nullptr;
+	for (auto *kv : candidates) {
+		Value share_val = kv->TryGetValue("share");
+		if (!share_val.IsNull() && !share_val.ToString().empty() &&
+		    StringUtil::CIEquals(share_val.ToString(), catalog_name)) {
+			chosen = kv;
+			break;
+		}
+	}
+	if (!chosen) {
+		for (auto *kv : candidates) {
+			auto secret_name = kv->GetName().GetIdentifierName();
+			if (StringUtil::CIEquals(secret_name, catalog_name) || secret_name == "__default_delta_sharing") {
+				chosen = kv;
+				break;
+			}
+		}
+	}
+	if (!chosen && candidates.size() == 1) {
+		chosen = candidates[0];
+	}
+	if (!chosen) {
+		throw InvalidInputException(
+		    "Found %llu delta_sharing secrets but none matches catalog '%s'. Set SHARE '%s' on the intended "
+		    "secret, or name the secret '%s'.",
+		    candidates.size(), catalog_name, catalog_name, catalog_name);
+	}
+
+	// Secret values are already right-trimmed at CREATE SECRET time.
+	Value endpoint_val = chosen->TryGetValue("endpoint");
+	out.endpoint = endpoint_val.IsNull() ? "" : endpoint_val.ToString();
+	Value token_val = chosen->TryGetValue("token");
+	out.token = token_val.IsNull() ? "" : token_val.ToString();
+	Value share_val = chosen->TryGetValue("share");
+	out.share = share_val.IsNull() ? "" : share_val.ToString();
+	// CREATE SECRET validates these, but a persisted secret does not pass through it again
+	if (out.endpoint.empty() || out.token.empty()) {
+		throw InvalidInputException("delta_sharing secret '%s' must have both an ENDPOINT and a TOKEN",
+		                            chosen->GetName().GetIdentifierName());
+	}
+	return true;
+}
+
+namespace {
+
+//! The presigned file lists this connection fetched in the current transaction, so that a statement scanning the
+//! same shared table twice (a self-join, a UNION) issues one /query and sees one snapshot rather than two that
+//! can differ. It is cleared when the transaction ends, so a later statement (including a re-executed prepared
+//! one) always fetches fresh URLs.
+class UCDeltaSharingFileCache : public ClientContextState {
+public:
+	static constexpr const char *KEY = "unity_catalog_delta_sharing_files";
+
+	unordered_map<string, UCDeltaSharingFiles> entries;
+	mutex lock;
+
+	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override {
+		Clear();
+	}
+	void TransactionRollback(MetaTransaction &transaction, ClientContext &context,
+	                         optional_ptr<ErrorData> error) override {
+		Clear();
+	}
+
+private:
+	void Clear() {
+		lock_guard<mutex> guard(lock);
+		entries.clear();
+	}
+};
+
+} // namespace
+
+//! A cached file list is dropped (and re-fetched) once its earliest URL is this close to expiring.
+static constexpr int64_t DELTA_SHARING_EXPIRY_MARGIN_MS = 60 * 1000;
+
+static int64_t CurrentEpochMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+	    .count();
+}
+
+static vector<string> GetDeltaSharingFileUrls(ClientContext &context, const UCDeltaSharingBindData &bd) {
+	auto cache = context.registered_state->GetOrCreate<UCDeltaSharingFileCache>(UCDeltaSharingFileCache::KEY);
+	// The token is part of the key: the same table can list different files for different recipients.
+	auto key = bd.endpoint + "\n" + bd.share_name + "\n" + bd.schema_name + "\n" + bd.table_name + "\n" + bd.token;
+	{
+		lock_guard<mutex> guard(cache->lock);
+		auto entry = cache->entries.find(key);
+		if (entry != cache->entries.end()) {
+			auto expiry_ms = entry->second.min_expiration_ms;
+			if (expiry_ms == 0 || expiry_ms - CurrentEpochMs() > DELTA_SHARING_EXPIRY_MARGIN_MS) {
+				return entry->second.urls;
+			}
+			cache->entries.erase(entry);
+		}
+	}
+	// Fetched outside the lock so a slow server does not block other statements on this connection.
+	auto files = UCAPI::QueryDeltaSharingTable(context, bd.endpoint, bd.share_name, bd.schema_name, bd.table_name,
+	                                           bd.token);
+	lock_guard<mutex> guard(cache->lock);
+	cache->entries[key] = files;
+	return files.urls;
+}
+
+//! Presigned URLs carry their signature in the query string, which anyone reading an error message or a log
+//! could replay until it expires. Keeps scheme, host and path, replaces everything from '?' to the end of the URL.
+static string RedactPresignedUrls(const string &message) {
+	auto ends_url = [](char c) {
+		return isspace(static_cast<unsigned char>(c)) || c == '\'' || c == '"' || c == ')' || c == ']' || c == '>' ||
+		       c == ',';
+	};
+	string out;
+	out.reserve(message.size());
+	idx_t i = 0;
+	while (i < message.size()) {
+		if (message.compare(i, 7, "http://") != 0 && message.compare(i, 8, "https://") != 0) {
+			out += message[i++];
+			continue;
+		}
+		idx_t end = i;
+		while (end < message.size() && !ends_url(message[end])) {
+			end++;
+		}
+		auto query = message.find('?', i);
+		if (query != string::npos && query < end) {
+			out.append(message, i, query - i);
+			out += "?<redacted>";
+		} else {
+			out.append(message, i, end - i);
+		}
+		i = end;
+	}
+	return out;
+}
+
+//! Rethrows `ex` as the same exception type with presigned-URL signatures removed from its message.
+[[noreturn]] static void ThrowWithRedactedUrls(const std::exception &ex) {
+	ErrorData error(ex);
+	ErrorData(error.Type(), RedactPresignedUrls(error.RawMessage())).Throw();
+}
+
+//! The parquet reader's "schema" option: every file is mapped onto the catalog columns by name, cast to the
+//! catalog type, and a column a file does not have reads as NULL.
+static Value BuildParquetSchema(const UCDeltaSharingBindData &bd) {
+	vector<Value> keys;
+	vector<Value> values;
+	for (idx_t i = 0; i < bd.column_names.size(); i++) {
+		child_list_t<Value> definition;
+		definition.emplace_back("name", Value(bd.column_names[i]));
+		definition.emplace_back("type", Value(bd.column_types[i].ToString()));
+		definition.emplace_back("default_value", Value(LogicalType::VARCHAR));
+		keys.emplace_back(bd.column_names[i]);
+		values.push_back(Value::STRUCT(std::move(definition)));
+	}
+	auto value_type = values[0].type();
+	return Value::MAP(LogicalType::VARCHAR, value_type, std::move(keys), std::move(values));
+}
+
+static unique_ptr<GlobalTableFunctionState> UCDeltaSharingInitGlobal(ClientContext &context,
+                                                                     TableFunctionInitInput &input) {
+	auto &bd = input.bind_data->Cast<UCDeltaSharingBindData>();
+	auto gstate = make_uniq<UCScanPlanGlobalState>();
+
+	auto file_urls = GetDeltaSharingFileUrls(context, bd);
+	if (file_urls.empty()) {
+		return std::move(gstate);
+	}
+
+	vector<Value> url_values;
+	url_values.reserve(file_urls.size());
+	for (auto &u : file_urls) {
+		url_values.emplace_back(u);
+	}
+	// Binding reads parquet footers over the presigned URLs, so its errors can quote them.
+	try {
+		auto parquet_fn = CopyParquetScanFunction(context, LogicalType::LIST(LogicalType::VARCHAR));
+		named_argument_map_t named_params;
+		named_params["schema"] = BuildParquetSchema(bd);
+		gstate->inner_bind_data = BindParquetScan(
+		    context, parquet_fn, {Value::LIST(LogicalType::VARCHAR, std::move(url_values))}, std::move(named_params));
+		AdoptInnerScan(context, *gstate, parquet_fn, input);
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &ex) {
+		ThrowWithRedactedUrls(ex);
+	}
+	return std::move(gstate);
+}
+
+static void UCDeltaSharingScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	try {
+		UCScanPlanScan(context, data, output);
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &ex) {
+		ThrowWithRedactedUrls(ex);
+	}
+}
+
+static TableFunction MakeUCDeltaSharingTableFunction() {
+	TableFunction func("uc_delta_sharing", {}, nullptr);
+	func.init_global = UCDeltaSharingInitGlobal;
+	func.init_local = UCScanPlanInitLocal;
+	func.function = UCDeltaSharingScan;
 	func.get_virtual_columns = UCScanPlanGetVirtualColumns;
 	func.table_scan_progress = UCScanPlanProgress;
 	func.filter_pushdown = true;
@@ -365,6 +658,34 @@ TableFunction UCTableEntry::GetScanFunction(ClientContext &context, unique_ptr<F
 		bd->lookup_info = make_uniq<EntryLookupInfo>(lookup_info);
 		bind_data = std::move(bd);
 		return MakeUCScanPlanTableFunction();
+	}
+
+	// --- Delta Sharing (Open Sharing) path ---
+	if (table_data->data_source_format == "DELTASHARING") {
+		if (lookup_info.GetAtClause()) {
+			throw NotImplementedException("Time travel is not yet supported for Delta Sharing table '%s'",
+			                              table_data->name);
+		}
+		DeltaSharingCredentials ds_creds;
+		if (!TryFindDeltaSharingCredentials(context, table_data->catalog_name, ds_creds)) {
+			throw NotImplementedException(
+			    "Table '%s' is of format 'DELTASHARING', which requires Open Sharing credentials "
+			    "(CREATE SECRET (TYPE delta_sharing, ENDPOINT '...', TOKEN '...')). "
+			    "Databricks-to-Databricks (D2D) shares do not expose an Open Sharing endpoint or vended credentials.",
+			    table_data->name);
+		}
+		auto bd = make_uniq<UCDeltaSharingBindData>();
+		bd->endpoint = std::move(ds_creds.endpoint);
+		bd->share_name = ds_creds.share.empty() ? table_data->catalog_name : std::move(ds_creds.share);
+		bd->schema_name = table_data->schema_name;
+		bd->table_name = table_data->name;
+		bd->token = std::move(ds_creds.token);
+		for (auto &column : GetColumns().Logical()) {
+			bd->column_names.push_back(column.Name().GetIdentifierName());
+			bd->column_types.push_back(column.Type());
+		}
+		bind_data = std::move(bd);
+		return MakeUCDeltaSharingTableFunction();
 	}
 
 	// --- Delta path ---

@@ -1172,4 +1172,89 @@ UCScanPlanResult UCAPI::FetchScanTasks(ClientContext &ctx, const string &catalog
 	return result;
 }
 
+UCDeltaSharingFiles UCAPI::QueryDeltaSharingTable(ClientContext &ctx, const string &endpoint,
+                                                  const string &share_name, const string &schema_name,
+                                                  const string &table_name, const string &token) {
+	string clean_endpoint = endpoint;
+	StringUtil::RTrim(clean_endpoint, "/");
+	// Names are path segments: encode them (including '/') so odd characters can't alter the route.
+	string url = clean_endpoint + "/shares/" + StringUtil::URLEncode(share_name) + "/schemas/" +
+	             StringUtil::URLEncode(schema_name) + "/tables/" + StringUtil::URLEncode(table_name) + "/query";
+	UC_LOG_DEBUG(ctx, "api-ds.QueryTable %s.%s.%s endpoint=%s", share_name, schema_name, table_name, clean_endpoint);
+	auto resp = MakeRequest(ctx, url, token, "{}");
+
+	UCDeltaSharingFiles result;
+	auto lines = StringUtil::Split(resp, "\n");
+	for (auto &line : lines) {
+		StringUtil::Trim(line);
+		if (line.empty()) {
+			continue;
+		}
+		YYJsonDoc doc(line);
+		auto *root = doc.Root();
+		if (!root || !yyjson_is_obj(root)) {
+			throw IOException("Delta Sharing: failed to parse NDJSON line from '%s'", url);
+		}
+		auto *meta_obj = yyjson_obj_get(root, "metaData");
+		if (meta_obj && yyjson_is_obj(meta_obj)) {
+			auto *format_obj = yyjson_obj_get(meta_obj, "format");
+			if (format_obj && yyjson_is_obj(format_obj)) {
+				auto provider = TryGetStrFromObject(format_obj, "provider", false);
+				if (!provider.empty() && StringUtil::Lower(provider) != "parquet") {
+					throw NotImplementedException(
+					    "Delta Sharing: table '%s.%s.%s' has unsupported format provider '%s' (only parquet is "
+					    "supported)",
+					    share_name, schema_name, table_name, provider);
+				}
+			}
+			// Delta Sharing parquet files do not contain partition columns, and column-mapped tables use
+			// physical column names. The scan binds parquet independently of the catalog schema, so both
+			// would silently yield wrong or missing columns. Fail loudly until they are supported.
+			auto *part_obj = yyjson_obj_get(meta_obj, "partitionColumns");
+			if (part_obj && yyjson_is_arr(part_obj) && yyjson_arr_size(part_obj) > 0) {
+				throw NotImplementedException(
+				    "Delta Sharing: table '%s.%s.%s' is partitioned, which is not yet supported", share_name,
+				    schema_name, table_name);
+			}
+			auto *conf_obj = yyjson_obj_get(meta_obj, "configuration");
+			if (conf_obj && yyjson_is_obj(conf_obj)) {
+				auto mapping_mode = TryGetStrFromObject(conf_obj, "delta.columnMapping.mode", false);
+				if (!mapping_mode.empty() && StringUtil::Lower(mapping_mode) != "none") {
+					throw NotImplementedException(
+					    "Delta Sharing: table '%s.%s.%s' uses column mapping (mode '%s'), which is not yet "
+					    "supported",
+					    share_name, schema_name, table_name, mapping_mode);
+				}
+			}
+			continue;
+		}
+		auto *file_obj = yyjson_obj_get(root, "file");
+		if (file_obj && yyjson_is_obj(file_obj)) {
+			auto *dv_obj = yyjson_obj_get(file_obj, "deletionVector");
+			if (dv_obj && !yyjson_is_null(dv_obj)) {
+				throw NotImplementedException(
+				    "Delta Sharing: table '%s.%s.%s' has deletion vectors, which are not yet supported", share_name,
+				    schema_name, table_name);
+			}
+			auto file_url = TryGetStrFromObject(file_obj, "url", false);
+			if (file_url.empty()) {
+				throw IOException("Delta Sharing: a file of table '%s.%s.%s' has no url", share_name, schema_name,
+				                  table_name);
+			}
+			result.urls.push_back(std::move(file_url));
+			auto *expiry_obj = yyjson_obj_get(file_obj, "expirationTimestamp");
+			if (expiry_obj && yyjson_is_int(expiry_obj)) {
+				auto expiry_ms = yyjson_get_sint(expiry_obj);
+				if (expiry_ms > 0 && (result.min_expiration_ms == 0 || expiry_ms < result.min_expiration_ms)) {
+					result.min_expiration_ms = expiry_ms;
+				}
+			}
+		}
+	}
+
+	UC_LOG_DEBUG(ctx, "api-ds.QueryTable %s.%s.%s -> files=%zu", share_name, schema_name, table_name,
+	             result.urls.size());
+	return result;
+}
+
 } // namespace duckdb

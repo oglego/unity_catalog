@@ -59,6 +59,44 @@ static void SetUCSecretParameters(CreateSecretFunction &function) {
 	function.named_parameters["aws_region"] = LogicalType::VARCHAR;
 }
 
+static unique_ptr<BaseSecret> CreateDeltaSharingSecretFunction(ClientContext &, CreateSecretInput &input) {
+	vector<string> prefix_paths;
+	auto result = make_uniq<KeyValueSecret>(prefix_paths, Identifier("delta_sharing"), "config", input.name);
+	for (const auto &named_param : input.options) {
+		auto lower_name = StringUtil::Lower(named_param.first);
+		if (lower_name == "token" || lower_name == "bearer_token") {
+			result->secret_map["token"] = named_param.second.ToString();
+		} else if (lower_name == "endpoint") {
+			auto endpoint = named_param.second.ToString();
+			StringUtil::RTrim(endpoint, "/");
+			result->secret_map["endpoint"] = std::move(endpoint);
+		} else if (lower_name == "share") {
+			result->secret_map["share"] = named_param.second.ToString();
+		} else {
+			throw InvalidInputException("Unknown named parameter passed to CreateDeltaSharingSecretFunction: " +
+			                            lower_name);
+		}
+	}
+
+	for (auto &required : {"endpoint", "token"}) {
+		auto entry = result->secret_map.find(required);
+		if (entry == result->secret_map.end() || entry->second.ToString().empty()) {
+			throw InvalidInputException("A delta_sharing secret requires a non-empty %s",
+			                            StringUtil::Upper(required));
+		}
+	}
+
+	result->redact_keys = {"token"};
+	return std::move(result);
+}
+
+static void SetDeltaSharingSecretParameters(CreateSecretFunction &function) {
+	function.named_parameters["token"] = LogicalType::VARCHAR;
+	function.named_parameters["bearer_token"] = LogicalType::VARCHAR;
+	function.named_parameters["endpoint"] = LogicalType::VARCHAR;
+	function.named_parameters["share"] = LogicalType::VARCHAR;
+}
+
 unique_ptr<SecretEntry> GetSecret(ClientContext &context, const string &secret_name) {
 	auto &secret_manager = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
@@ -196,6 +234,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	CreateSecretFunction mysql_secret_function_deprecated = {"uc", "config", CreateUCSecretFunction<true>};
 	SetUCSecretParameters(mysql_secret_function_deprecated);
 	loader.RegisterFunction(mysql_secret_function_deprecated);
+
+	// Register delta_sharing secret type for Open Sharing (.share endpoint + bearer token)
+	SecretType ds_secret_type;
+	ds_secret_type.name = "delta_sharing";
+	ds_secret_type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+	ds_secret_type.default_provider = "config";
+	loader.RegisterSecretType(ds_secret_type);
+
+	CreateSecretFunction ds_secret_function = {"delta_sharing", "config", CreateDeltaSharingSecretFunction};
+	SetDeltaSharingSecretParameters(ds_secret_function);
+	loader.RegisterFunction(ds_secret_function);
 
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	auto extension = make_shared_ptr<UnityCatalogStorageExtension<false>>();
